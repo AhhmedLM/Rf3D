@@ -16,10 +16,11 @@ pub struct RenderState {
     pub backend_label: &'static str,
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
-    pub surface: wgpu::Surface<'static>,
+    pub surface: Option<wgpu::Surface<'static>>,
     pub config: wgpu::SurfaceConfiguration,
     depth_format: wgpu::TextureFormat,
     depth_view: wgpu::TextureView,
+    sky_pipeline: wgpu::RenderPipeline,
     pbr: PbrRenderer,
     overlay: OverlayRenderer,
     pub egui_renderer: egui_wgpu::Renderer,
@@ -46,15 +47,6 @@ impl RenderState {
             compatible_surface: Some(&surface),
             force_fallback_adapter: false,
         }))
-        .or_else(|| {
-            // Explicit GLES fallback if Vulkan surface adapter wasn't returned.
-            let gl_inst = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-                backends: wgpu::Backends::GL,
-                ..Default::default()
-            });
-            let _ = gl_inst;
-            None
-        })
         .ok_or_else(|| "No compatible Vulkan or GLES GPU adapter found".to_string())?;
 
         let info = adapter.get_info();
@@ -107,6 +99,47 @@ impl RenderState {
         let depth_format = wgpu::TextureFormat::Depth32Float;
         let depth_view = create_depth_view(&device, width, height, depth_format);
 
+        let sky_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("rf3d_sky_shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/sky.wgsl").into()),
+        });
+        let sky_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("rf3d_sky_pl"),
+            bind_group_layouts: &[],
+            push_constant_ranges: &[],
+        });
+        let sky_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("rf3d_sky_pipeline"),
+            layout: Some(&sky_pl),
+            vertex: wgpu::VertexState {
+                module: &sky_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &sky_shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: color_format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: depth_format,
+                depth_write_enabled: false,
+                depth_compare: wgpu::CompareFunction::Always,
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
+
         let pbr = PbrRenderer::new(&device, &queue, color_format, depth_format);
         let overlay = OverlayRenderer::new(&device, &pbr.camera_bgl, color_format, depth_format);
         let egui_renderer = egui_wgpu::Renderer::new(&device, color_format, None, 1, false);
@@ -117,14 +150,21 @@ impl RenderState {
             backend_label,
             device,
             queue,
-            surface,
+            surface: Some(surface),
             config,
             depth_format,
             depth_view,
+            sky_pipeline,
             pbr,
             overlay,
             egui_renderer,
         })
+    }
+
+    /// Drops the active swapchain surface before Android destroys `ANativeWindow`
+    /// (prevents `VK_ERROR_NATIVE_WINDOW_IN_USE_KHR` and segfaults during SAF picker/settings).
+    pub fn suspend(&mut self) {
+        self.surface = None;
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -133,15 +173,31 @@ impl RenderState {
         }
         self.config.width = width;
         self.config.height = height;
-        self.surface.configure(&self.device, &self.config);
+        if let Some(ref surface) = self.surface {
+            surface.configure(&self.device, &self.config);
+        }
         self.depth_view = create_depth_view(&self.device, width, height, self.depth_format);
     }
 
     pub fn recreate_surface(&mut self, window: Arc<Window>) {
-        if let Ok(surf) = self.instance.create_surface(Arc::clone(&window)) {
-            self.surface = surf;
-            let size = window.inner_size();
-            self.resize(size.width.max(1), size.height.max(1));
+        // Guarantee old VkSurfaceKHR is completely destroyed BEFORE creating the replacement.
+        self.surface = None;
+        let size = window.inner_size();
+        if size.width == 0 || size.height == 0 {
+            return;
+        }
+        match self.instance.create_surface(Arc::clone(&window)) {
+            Ok(surf) => {
+                self.config.width = size.width.max(1);
+                self.config.height = size.height.max(1);
+                surf.configure(&self.device, &self.config);
+                self.depth_view = create_depth_view(&self.device, self.config.width, self.config.height, self.depth_format);
+                self.surface = Some(surf);
+                log::info!("Rf3D surface recreated ({}x{})", self.config.width, self.config.height);
+            }
+            Err(e) => {
+                log::error!("recreate_surface failed: {e}");
+            }
         }
     }
 
@@ -155,10 +211,16 @@ impl RenderState {
         full_output: egui::FullOutput,
         pixels_per_point: f32,
     ) {
-        let frame = match self.surface.get_current_texture() {
+        let Some(ref surface) = self.surface else {
+            return;
+        };
+        if self.config.width == 0 || self.config.height == 0 {
+            return;
+        }
+        let frame = match surface.get_current_texture() {
             Ok(f) => f,
             Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
-                self.surface.configure(&self.device, &self.config);
+                surface.configure(&self.device, &self.config);
                 return;
             }
             Err(_) => return,
@@ -167,10 +229,14 @@ impl RenderState {
 
         self.pbr.sync_scene(&self.device, &self.queue, scene);
 
-        let [vx, vy, vw, vh] = viewport_rect_px;
-        let vw = vw.max(1).min(self.config.width);
-        let vh = vh.max(1).min(self.config.height);
+        // Strictly clamp viewport & scissor so vx + vw <= config.width and vy + vh <= config.height.
+        let [raw_vx, raw_vy, raw_vw, raw_vh] = viewport_rect_px;
+        let vx = raw_vx.min(self.config.width.saturating_sub(1));
+        let vy = raw_vy.min(self.config.height.saturating_sub(1));
+        let vw = raw_vw.clamp(1, self.config.width.saturating_sub(vx).max(1));
+        let vh = raw_vh.clamp(1, self.config.height.saturating_sub(vy).max(1));
         let aspect = vw as f32 / vh as f32;
+
         let mode_f = match scene.viewport_mode {
             ViewportMode::MaterialPreview => 0.0,
             ViewportMode::FullPreview => 1.0,
@@ -200,7 +266,7 @@ impl RenderState {
 
         let draw_list = self.pbr.prepare(&self.device, &self.queue, scene);
 
-        // 1. 3D scene pass scoped strictly to the viewport rect so panels don't cover the center.
+        // 1. 3D scene pass with studio gradient backdrop + PBR + overlay
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("rf3d_3d_pass"),
@@ -209,9 +275,9 @@ impl RenderState {
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.086,
-                            g: 0.094,
-                            b: 0.114,
+                            r: 0.075,
+                            g: 0.088,
+                            b: 0.118,
                             a: 1.0,
                         }),
                         store: wgpu::StoreOp::Store,
@@ -230,6 +296,8 @@ impl RenderState {
             });
             pass.set_viewport(vx as f32, vy as f32, vw as f32, vh as f32, 0.0, 1.0);
             pass.set_scissor_rect(vx, vy, vw, vh);
+            pass.set_pipeline(&self.sky_pipeline);
+            pass.draw(0..3, 0..1);
             self.pbr.render(&mut pass, &draw_list);
             self.overlay.render(&self.device, &mut pass, &self.pbr.camera_bg, scene, gizmo_mode, active_axis);
         }

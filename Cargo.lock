@@ -1642,7 +1642,7 @@ checksum = "19b30a45b0cd0bcca8037f3d0dc3421eaf95327a17cad11964fb8179b4fc4832"
 
 [[package]]
 name = "rf3d-app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "android-activity",
  "android_logger",
@@ -1663,7 +1663,7 @@ dependencies = [
 
 [[package]]
 name = "rf3d-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "bincode",
@@ -2690,7 +2690,7 @@ checksum = "ea6fc2961e4ef194dcbfe56bb845534d0dc8098940c7e5c012a258bfec6701bd"
 
 [[package]]
 name = "xatlas-rs"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cc",
 ]

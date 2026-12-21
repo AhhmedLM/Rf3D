@@ -15,7 +15,7 @@ gradle :app:assembleRelease --no-daemon
 
 mkdir -p "${ROOT_DIR}/dist"
 APK_SRC="${ROOT_DIR}/android/app/build/outputs/apk/release/app-release.apk"
-APK_DST="${ROOT_DIR}/dist/Rf3D-v0.1.0-arm64-v8a.apk"
+APK_DST="${ROOT_DIR}/dist/Rf3D-v0.1.1-arm64-v8a.apk"
 cp "${APK_SRC}" "${APK_DST}"
 
 echo "==> APK ready: ${APK_DST}"

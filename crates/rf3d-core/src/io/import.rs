@@ -283,11 +283,14 @@ fn build_mesh_from_gltf_prim(
     buffers: &[gltf::buffer::Data],
     name: &str,
 ) -> MeshGeometry {
-    let reader = prim.reader(|buffer| Some(&buffers[buffer.index()]));
+    let reader = prim.reader(|buffer| buffers.get(buffer.index()).map(|b| b.0.as_slice()));
     let positions: Vec<[f32; 3]> = reader
         .read_positions()
         .map(|it| it.collect())
         .unwrap_or_default();
+    if positions.is_empty() {
+        return MeshGeometry::new(0, name.to_string(), Vec::new(), Vec::new(), 0);
+    }
     let normals: Vec<[f32; 3]> = reader
         .read_normals()
         .map(|it| it.collect())

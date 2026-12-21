@@ -88,7 +88,24 @@ impl WorkerHandle {
                 while let Ok(job) = job_rx.recv() {
                     busy_w.store(true, Ordering::Release);
                     pct_w.store(10, Ordering::Release);
-                    let result = run_job(job, &pct_w, &txt_w);
+                    let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        run_job(job, &pct_w, &txt_w)
+                    })) {
+                        Ok(res) => res,
+                        Err(payload) => {
+                            let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                                (*s).to_string()
+                            } else if let Some(s) = payload.downcast_ref::<String>() {
+                                s.clone()
+                            } else {
+                                "Unexpected error while processing file".to_string()
+                            };
+                            WorkerResult::Error {
+                                job: "Task".to_string(),
+                                message: msg,
+                            }
+                        }
+                    };
                     pct_w.store(100, Ordering::Release);
                     busy_w.store(false, Ordering::Release);
                     if res_tx.send(result).is_err() {

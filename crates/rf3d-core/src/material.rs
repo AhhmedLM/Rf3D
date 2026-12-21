@@ -39,11 +39,19 @@ impl TextureData {
         }
     }
 
-    pub fn from_rgba(width: u32, height: u32, pixels: Vec<u8>, srgb: bool) -> Self {
-        assert_eq!(pixels.len(), (width as usize) * (height as usize) * 4);
+    pub fn from_rgba(width: u32, height: u32, mut pixels: Vec<u8>, srgb: bool) -> Self {
+        let w = width.max(1);
+        let h = height.max(1);
+        let expected = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+        if width == 0 || height == 0 {
+            return Self::solid(1, 1, [220, 220, 225, 255], srgb);
+        }
+        if pixels.len() != expected {
+            pixels.resize(expected, 255);
+        }
         Self {
-            width,
-            height,
+            width: w,
+            height: h,
             pixels,
             srgb,
             revision: 1,

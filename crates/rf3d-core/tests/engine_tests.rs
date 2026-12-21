@@ -245,10 +245,9 @@ fn rf3d_project_roundtrip_and_multi_format_exports() {
 
 #[test]
 fn input_router_strict_stylus_vs_two_finger_and_palm_rejection() {
+    // 1. Default mode: 1 finger orbits camera (never edits), 2 fingers pan + pinch zoom.
     let mut router = InputRouter::new();
-
-    // 1 finger alone must NEVER produce a canvas edit.
-    let a1 = router.process(RawPointerEvent {
+    let _ = router.process(RawPointerEvent {
         pointer_id: 1,
         tool_type: ToolType::Finger,
         action: PointerAction::Down,
@@ -259,10 +258,72 @@ fn input_router_strict_stylus_vs_two_finger_and_palm_rejection() {
         stylus_primary_btn: false,
         timestamp_ms: 100,
     }, false);
-    assert_eq!(a1, vec![CanvasAction::Ignored]);
+    let f1_orbit = router.process(RawPointerEvent {
+        pointer_id: 1,
+        tool_type: ToolType::Finger,
+        action: PointerAction::Move,
+        x: 130.0,
+        y: 110.0,
+        pressure: 1.0,
+        touch_major: 15.0,
+        stylus_primary_btn: false,
+        timestamp_ms: 115,
+    }, false);
+    assert!(f1_orbit.iter().any(|a| matches!(a, CanvasAction::Orbit { .. })));
 
-    // 2 fingers produce Orbit/Zoom.
     let _ = router.process(RawPointerEvent {
+        pointer_id: 2,
+        tool_type: ToolType::Finger,
+        action: PointerAction::Down,
+        x: 230.0,
+        y: 110.0,
+        pressure: 1.0,
+        touch_major: 15.0,
+        stylus_primary_btn: false,
+        timestamp_ms: 120,
+    }, false);
+    let f2 = router.process(RawPointerEvent {
+        pointer_id: 1,
+        tool_type: ToolType::Finger,
+        action: PointerAction::Move,
+        x: 100.0,
+        y: 125.0,
+        pressure: 1.0,
+        touch_major: 15.0,
+        stylus_primary_btn: false,
+        timestamp_ms: 135,
+    }, false);
+    assert!(f2.iter().any(|a| matches!(a, CanvasAction::Pan { .. })));
+    assert!(f2.iter().any(|a| matches!(a, CanvasAction::Zoom { .. })));
+
+    // 2. Strict 2F-only mode: 1 finger is ignored, 2 fingers orbit/zoom.
+    let mut strict = InputRouter::new();
+    strict.allow_single_finger_orbit = false;
+    let _ = strict.process(RawPointerEvent {
+        pointer_id: 1,
+        tool_type: ToolType::Finger,
+        action: PointerAction::Down,
+        x: 100.0,
+        y: 100.0,
+        pressure: 1.0,
+        touch_major: 15.0,
+        stylus_primary_btn: false,
+        timestamp_ms: 100,
+    }, false);
+    let ignored = strict.process(RawPointerEvent {
+        pointer_id: 1,
+        tool_type: ToolType::Finger,
+        action: PointerAction::Move,
+        x: 120.0,
+        y: 100.0,
+        pressure: 1.0,
+        touch_major: 15.0,
+        stylus_primary_btn: false,
+        timestamp_ms: 110,
+    }, false);
+    assert_eq!(ignored, vec![CanvasAction::Ignored]);
+
+    let _ = strict.process(RawPointerEvent {
         pointer_id: 2,
         tool_type: ToolType::Finger,
         action: PointerAction::Down,
@@ -271,22 +332,22 @@ fn input_router_strict_stylus_vs_two_finger_and_palm_rejection() {
         pressure: 1.0,
         touch_major: 15.0,
         stylus_primary_btn: false,
-        timestamp_ms: 110,
+        timestamp_ms: 120,
     }, false);
-    let orbit = router.process(RawPointerEvent {
+    let orbit2 = strict.process(RawPointerEvent {
         pointer_id: 1,
         tool_type: ToolType::Finger,
         action: PointerAction::Move,
-        x: 120.0,
-        y: 110.0,
+        x: 140.0,
+        y: 115.0,
         pressure: 1.0,
         touch_major: 15.0,
         stylus_primary_btn: false,
-        timestamp_ms: 125,
+        timestamp_ms: 135,
     }, false);
-    assert!(orbit.iter().any(|a| matches!(a, CanvasAction::Orbit { .. })));
+    assert!(orbit2.iter().any(|a| matches!(a, CanvasAction::Orbit { .. })));
 
-    // Stylus takes over immediately and rejects palm touches during cooldown.
+    // 3. Stylus takes over immediately and rejects palm touches during cooldown & large contact.
     let sd = router.process(RawPointerEvent {
         pointer_id: 10,
         tool_type: ToolType::Stylus,
@@ -300,7 +361,6 @@ fn input_router_strict_stylus_vs_two_finger_and_palm_rejection() {
     }, false);
     assert!(matches!(sd[0], CanvasAction::StylusDown { pressure, eraser: false, .. } if (pressure - 0.65).abs() < 0.01));
 
-    // Palm touch during active stylus MUST be ignored.
     let palm = router.process(RawPointerEvent {
         pointer_id: 3,
         tool_type: ToolType::Finger,
@@ -308,13 +368,12 @@ fn input_router_strict_stylus_vs_two_finger_and_palm_rejection() {
         x: 50.0,
         y: 50.0,
         pressure: 1.0,
-        touch_major: 60.0,
+        touch_major: 68.0,
         stylus_primary_btn: false,
         timestamp_ms: 210,
     }, false);
     assert_eq!(palm, vec![CanvasAction::Ignored]);
 
-    // Release stylus; finger within 300ms cooldown MUST still be palm-rejected.
     let _ = router.process(RawPointerEvent {
         pointer_id: 10,
         tool_type: ToolType::Stylus,
@@ -335,9 +394,23 @@ fn input_router_strict_stylus_vs_two_finger_and_palm_rejection() {
         pressure: 1.0,
         touch_major: 15.0,
         stylus_primary_btn: false,
-        timestamp_ms: 350,
+        timestamp_ms: 400,
     }, false);
     assert_eq!(post_palm, vec![CanvasAction::Ignored]);
+
+    // Large palm touch after cooldown MUST still be rejected.
+    let big_palm = router.process(RawPointerEvent {
+        pointer_id: 5,
+        tool_type: ToolType::Finger,
+        action: PointerAction::Down,
+        x: 400.0,
+        y: 400.0,
+        pressure: 1.0,
+        touch_major: 70.0,
+        stylus_primary_btn: false,
+        timestamp_ms: 900,
+    }, false);
+    assert_eq!(big_palm, vec![CanvasAction::Ignored]);
 
     // Stylus Eraser end reports eraser=true.
     let er = router.process(RawPointerEvent {
@@ -349,7 +422,7 @@ fn input_router_strict_stylus_vs_two_finger_and_palm_rejection() {
         pressure: 0.8,
         touch_major: 1.0,
         stylus_primary_btn: false,
-        timestamp_ms: 900,
+        timestamp_ms: 950,
     }, false);
     assert!(matches!(er[0], CanvasAction::StylusDown { eraser: true, .. }));
 }

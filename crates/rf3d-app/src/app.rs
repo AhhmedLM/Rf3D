@@ -25,7 +25,11 @@ use crate::ui::files_ui::draw_file_dialog;
 use crate::ui::inspector::draw_inspector;
 use crate::ui::outliner::draw_outliner;
 use crate::ui::uv_view::UvViewState;
-use crate::ui::{apply_dark_tablet_theme, ActiveTool, FaceSelectMode, FileDialogKind, InspectorTab, UiAction, UiState};
+use crate::ui::{
+    apply_dark_tablet_theme, draw_tool_icon, ACCENT_AMBER, ACCENT_BLUE, ACCENT_GREEN, ACCENT_RED,
+    ActiveTool, BG_BAR, BG_CARD, BG_PANEL, BORDER_SUBTLE, FaceSelectMode, FileDialogKind,
+    InspectorTab, TEXT_MUTED, TEXT_PRIMARY, UiAction, UiState,
+};
 
 struct GizmoDrag {
     node_id: NodeId,
@@ -49,10 +53,15 @@ pub struct Rf3dApp {
     viewport_rect_pts: egui::Rect,
     gizmo_drag: Option<GizmoDrag>,
     hovered_axis: Option<GizmoAxis>,
+    is_suspended: bool,
     // Desktop mouse fallback state
+    #[cfg(not(target_os = "android"))]
     mouse_pos: Vec2,
+    #[cfg(not(target_os = "android"))]
     mouse_left_down: bool,
+    #[cfg(not(target_os = "android"))]
     mouse_right_down: bool,
+    #[cfg(not(target_os = "android"))]
     mouse_mid_down: bool,
     shift_held: bool,
 }
@@ -67,7 +76,8 @@ impl Rf3dApp {
     pub fn new() -> Self {
         let egui_ctx = egui::Context::default();
         apply_dark_tablet_theme(&egui_ctx);
-        let ui = UiState::new(platform::default_storage_root());
+        let mut ui = UiState::new(platform::default_storage_root());
+        ui.has_all_files = platform::has_all_files_access();
         Self {
             window: None,
             render: None,
@@ -80,15 +90,34 @@ impl Rf3dApp {
             worker: WorkerHandle::spawn(),
             ui,
             uv_view: UvViewState::default(),
-            viewport_rect_pts: egui::Rect::from_min_size(egui::pos2(200.0, 48.0), egui::vec2(800.0, 600.0)),
+            viewport_rect_pts: egui::Rect::from_min_size(egui::pos2(280.0, 52.0), egui::vec2(720.0, 620.0)),
             gizmo_drag: None,
             hovered_axis: None,
+            is_suspended: false,
+            #[cfg(not(target_os = "android"))]
             mouse_pos: Vec2::ZERO,
+            #[cfg(not(target_os = "android"))]
             mouse_left_down: false,
+            #[cfg(not(target_os = "android"))]
             mouse_right_down: false,
+            #[cfg(not(target_os = "android"))]
             mouse_mid_down: false,
             shift_held: false,
         }
+    }
+
+    /// True ONLY when `pos` lies outside the 3D viewport or over a real egui window/popup/panel.
+    fn is_point_over_ui(&self, pos: egui::Pos2) -> bool {
+        if self.ui.file_dialog.is_some() {
+            return true;
+        }
+        if !self.viewport_rect_pts.contains(pos) {
+            return true;
+        }
+        self.egui_ctx
+            .layer_id_at(pos)
+            .map(|l| l.order != egui::Order::Background)
+            .unwrap_or(false)
     }
 
     fn poll_platform_and_worker(&mut self) {
@@ -132,12 +161,11 @@ impl Rf3dApp {
         let pointer_events = platform::drain_pointer_events();
         let ppp = self.egui_ctx.pixels_per_point().max(1.0);
         for mut ev in pointer_events {
-            // Convert Android physical pixels -> egui logical points
+            // Convert Android physical pixels -> egui logical dp (including touch_major!)
             ev.x /= ppp;
             ev.y /= ppp;
-            let over_ui = self.egui_ctx.is_pointer_over_area()
-                || self.ui.file_dialog.is_some()
-                || !self.viewport_rect_pts.contains(egui::pos2(ev.x, ev.y));
+            ev.touch_major /= ppp;
+            let over_ui = self.is_point_over_ui(egui::pos2(ev.x, ev.y));
             let actions = self.input_router.process(ev, over_ui);
             for a in actions {
                 self.handle_canvas_action(a);
@@ -315,6 +343,27 @@ impl Rf3dApp {
                     }
                 }
                 UiAction::Focus => self.scene.focus_selected(),
+                UiAction::SetCameraPreset(preset) => {
+                    match preset {
+                        0 => {
+                            self.scene.camera.yaw = 0.65;
+                            self.scene.camera.pitch = 0.42;
+                        }
+                        1 => {
+                            self.scene.camera.yaw = 0.0;
+                            self.scene.camera.pitch = 0.0;
+                        }
+                        2 => {
+                            self.scene.camera.yaw = std::f32::consts::FRAC_PI_2;
+                            self.scene.camera.pitch = 0.0;
+                        }
+                        _ => {
+                            self.scene.camera.yaw = 0.0;
+                            self.scene.camera.pitch = 1.48;
+                        }
+                    }
+                    self.scene.focus_all();
+                }
                 UiAction::GroundSelected => {
                     if let Some(id) = self.scene.selected_node {
                         if let Some((before, after)) = self.scene.ground_to_zero(id) {
@@ -839,51 +888,155 @@ impl Rf3dApp {
 
     fn build_ui(&mut self, ctx: &egui::Context) {
         let screen = ctx.screen_rect();
-        let is_narrow = screen.width() < 860.0; // Split-screen / portrait adaptive layout
+        let is_narrow = screen.width() < 860.0;
         let backend_lbl = self.render.as_ref().map(|r| r.backend_label).unwrap_or("...");
 
-        // --- TOP TOOLBAR ---
+        // --- TOP STUDIO BAR (52dp, uncluttered) ---
         egui::TopBottomPanel::top("rf3d_top_bar")
-            .exact_height(46.0)
+            .exact_height(52.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(BG_BAR)
+                    .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                    .inner_margin(egui::Margin::symmetric(10, 6)),
+            )
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
-                    ui.label(RichText::new("Rf3D").strong().size(16.0).color(Color32::from_rgb(96, 165, 250)));
-                    ui.separator();
+                    // Brand badge
+                    egui::Frame::new()
+                        .fill(Color32::from_rgb(28, 46, 82))
+                        .corner_radius(egui::CornerRadius::same(8))
+                        .inner_margin(egui::Margin::symmetric(10, 5))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new("Rf3D")
+                                    .strong()
+                                    .size(15.5)
+                                    .color(Color32::from_rgb(147, 197, 253)),
+                            );
+                        });
 
-                    egui::menu::menu_button(ui, "File", |ui| {
+                    ui.add_space(4.0);
+                    let import_btn = egui::Button::new(
+                        RichText::new("Import").strong().color(Color32::WHITE),
+                    )
+                    .fill(ACCENT_BLUE)
+                    .min_size(egui::vec2(72.0, 34.0));
+                    if ui.add(import_btn).clicked() {
+                        self.ui.has_all_files = platform::has_all_files_access();
+                        self.ui.invalidate_dir_cache();
+                        self.ui.file_dialog = Some(FileDialogKind::ImportModels);
+                    }
+                    if ui
+                        .add(egui::Button::new("Export").min_size(egui::vec2(66.0, 34.0)))
+                        .clicked()
+                    {
+                        self.ui.has_all_files = platform::has_all_files_access();
+                        self.ui.browser_filename = "rf3d_export.glb".into();
+                        self.ui.file_dialog = Some(FileDialogKind::ExportScene);
+                    }
+                    egui::menu::menu_button(ui, "Project", |ui| {
                         if ui.button("New Scene").clicked() {
                             self.ui.pending_events.push(UiAction::NewScene);
                             ui.close_menu();
                         }
                         if ui.button("Open .rf3d...").clicked() {
+                            self.ui.has_all_files = platform::has_all_files_access();
+                            self.ui.invalidate_dir_cache();
                             self.ui.file_dialog = Some(FileDialogKind::OpenProject);
                             ui.close_menu();
                         }
                         if ui.button("Save .rf3d...").clicked() {
+                            self.ui.has_all_files = platform::has_all_files_access();
                             self.ui.browser_filename = "scene.rf3d".into();
                             self.ui.file_dialog = Some(FileDialogKind::SaveProject);
                             ui.close_menu();
                         }
-                        ui.separator();
-                        if ui.button("Import 3D Assets...").clicked() {
-                            self.ui.file_dialog = Some(FileDialogKind::ImportModels);
-                            ui.close_menu();
-                        }
-                        if ui.button("Export (GLB/glTF/OBJ)...").clicked() {
-                            self.ui.browser_filename = "rf3d_export.glb".into();
-                            self.ui.file_dialog = Some(FileDialogKind::ExportScene);
-                            ui.close_menu();
-                        }
                     });
 
-                    if ui.add_enabled(self.history.can_undo(), egui::Button::new("Undo")).clicked() {
+                    ui.separator();
+                    if ui
+                        .add_enabled(self.history.can_undo(), egui::Button::new("Undo").min_size(egui::vec2(54.0, 34.0)))
+                        .clicked()
+                    {
                         self.ui.pending_events.push(UiAction::Undo);
                     }
-                    if ui.add_enabled(self.history.can_redo(), egui::Button::new("Redo")).clicked() {
+                    if ui
+                        .add_enabled(self.history.can_redo(), egui::Button::new("Redo").min_size(egui::vec2(54.0, 34.0)))
+                        .clicked()
+                    {
                         self.ui.pending_events.push(UiAction::Redo);
                     }
-                    ui.separator();
 
+                    ui.separator();
+                    let is_hdri = self.scene.viewport_mode == ViewportMode::MaterialPreview;
+                    if ui.selectable_label(is_hdri, "Studio HDRI").clicked() {
+                        self.scene.viewport_mode = ViewportMode::MaterialPreview;
+                    }
+                    if ui.selectable_label(!is_hdri, "Single Light").clicked() {
+                        self.scene.viewport_mode = ViewportMode::FullPreview;
+                    }
+                    if !is_hdri && ui.small_button("Light").clicked() {
+                        self.ui.show_light_popover = !self.ui.show_light_popover;
+                    }
+
+                    if !is_narrow {
+                        ui.separator();
+                        if ui.selectable_label(self.ui.uv_split_open, "UV 2D").clicked() {
+                            self.ui.uv_split_open = !self.ui.uv_split_open;
+                        }
+                        if ui.button("Focus").clicked() {
+                            self.ui.pending_events.push(UiAction::Focus);
+                        }
+                        if ui.button("Y=0").clicked() {
+                            self.ui.pending_events.push(UiAction::GroundSelected);
+                        }
+                        if ui.selectable_label(self.scene.snap.enabled, "Snap").clicked() {
+                            self.ui.pending_events.push(UiAction::ToggleSnap);
+                        }
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        // GPU backend pill
+                        egui::Frame::new()
+                            .fill(Color32::from_rgb(20, 48, 38))
+                            .corner_radius(egui::CornerRadius::same(6))
+                            .inner_margin(egui::Margin::symmetric(8, 4))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(backend_lbl).size(11.5).strong().color(ACCENT_GREEN));
+                            });
+                        if ui
+                            .selectable_label(self.ui.show_inspector, "Inspector")
+                            .clicked()
+                        {
+                            self.ui.show_inspector = !self.ui.show_inspector;
+                        }
+                        if ui
+                            .selectable_label(self.ui.show_outliner, "Scene")
+                            .clicked()
+                        {
+                            self.ui.show_outliner = !self.ui.show_outliner;
+                        }
+                        if self.worker.is_busy() {
+                            ui.spinner();
+                            ui.label(RichText::new(self.worker.status()).size(12.0).color(ACCENT_AMBER));
+                        }
+                    });
+                });
+            });
+
+        // --- LEFT VERTICAL VECTOR TOOL RAIL (56dp) ---
+        egui::SidePanel::left("rf3d_tool_rail")
+            .exact_width(56.0)
+            .resizable(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(BG_BAR)
+                    .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                    .inner_margin(egui::Margin::symmetric(6, 10)),
+            )
+            .show(ctx, |ui| {
+                ui.vertical_centered(|ui| {
                     for tool in [
                         ActiveTool::Select,
                         ActiveTool::Move,
@@ -892,78 +1045,66 @@ impl Rf3dApp {
                         ActiveTool::FaceSelect,
                         ActiveTool::Paint,
                     ] {
-                        if ui.selectable_label(self.ui.tool == tool, tool.label()).clicked() {
+                        let active = self.ui.tool == tool;
+                        let (rect, resp) =
+                            ui.allocate_exact_size(egui::vec2(44.0, 44.0), egui::Sense::click());
+                        let fill = if active {
+                            ACCENT_BLUE
+                        } else if resp.hovered() {
+                            Color32::from_rgb(42, 50, 68)
+                        } else {
+                            Color32::from_rgb(28, 33, 45)
+                        };
+                        let stroke = if active {
+                            egui::Stroke::new(1.4_f32, Color32::from_rgb(147, 197, 253))
+                        } else {
+                            egui::Stroke::new(1.0_f32, BORDER_SUBTLE)
+                        };
+                        ui.painter().rect(rect, egui::CornerRadius::same(10), fill, stroke, egui::StrokeKind::Inside);
+                        let icon_col = if active { Color32::WHITE } else { TEXT_PRIMARY };
+                        draw_tool_icon(ui.painter(), rect, tool, icon_col);
+                        if resp.on_hover_text(tool.label()).clicked() {
                             self.ui.tool = tool;
                             if tool == ActiveTool::Paint {
                                 self.ui.tab = InspectorTab::Paint;
+                                self.ui.show_inspector = true;
                             } else if tool == ActiveTool::FaceSelect {
                                 self.ui.tab = InspectorTab::Faces;
+                                self.ui.show_inspector = true;
                             }
                         }
+                        ui.add_space(6.0);
                     }
-
-                    ui.separator();
-                    let mode_lbl = match self.scene.viewport_mode {
-                        ViewportMode::MaterialPreview => "Mat HDRI",
-                        ViewportMode::FullPreview => "Full Light",
-                    };
-                    if ui.button(mode_lbl).on_hover_text("Switch Material Preview / Full Preview").clicked() {
-                        self.scene.viewport_mode = match self.scene.viewport_mode {
-                            ViewportMode::MaterialPreview => ViewportMode::FullPreview,
-                            ViewportMode::FullPreview => ViewportMode::MaterialPreview,
-                        };
-                    }
-                    if self.scene.viewport_mode == ViewportMode::FullPreview {
-                        if ui.small_button("Light").clicked() {
-                            self.ui.show_light_popover = !self.ui.show_light_popover;
-                        }
-                    }
-                    if ui.selectable_label(self.ui.uv_split_open, "UV 2D").clicked() {
-                        self.ui.uv_split_open = !self.ui.uv_split_open;
-                    }
-                    if ui.button("Focus").clicked() {
-                        self.ui.pending_events.push(UiAction::Focus);
-                    }
-                    if ui.button("Y=0").clicked() {
-                        self.ui.pending_events.push(UiAction::GroundSelected);
-                    }
-                    if ui.selectable_label(self.scene.snap.enabled, "Snap").clicked() {
-                        self.ui.pending_events.push(UiAction::ToggleSnap);
-                    }
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(RichText::new(backend_lbl).small().strong().color(Color32::from_rgb(74, 222, 128)));
-                        if self.worker.is_busy() {
-                            ui.spinner();
-                            ui.label(RichText::new(self.worker.status()).small().color(Color32::from_rgb(251, 191, 36)));
-                        }
-                        if is_narrow {
-                            if ui.selectable_label(self.ui.show_inspector_narrow, "Props").clicked() {
-                                self.ui.show_inspector_narrow = !self.ui.show_inspector_narrow;
-                            }
-                            if ui.selectable_label(self.ui.show_outliner_narrow, "Tree").clicked() {
-                                self.ui.show_outliner_narrow = !self.ui.show_outliner_narrow;
-                            }
-                        }
-                    });
                 });
             });
 
-        // --- LEFT OUTLINER ---
-        if !is_narrow || self.ui.show_outliner_narrow {
+        // --- COLLAPSIBLE SCENE OUTLINER ---
+        if self.ui.show_outliner {
             egui::SidePanel::left("rf3d_outliner")
-                .default_width(215.0)
-                .width_range(170.0..=300.0)
+                .default_width(220.0)
+                .width_range(175.0..=300.0)
+                .frame(
+                    egui::Frame::new()
+                        .fill(BG_PANEL)
+                        .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                        .inner_margin(egui::Margin::same(10)),
+                )
                 .show(ctx, |ui| {
                     draw_outliner(ui, &mut self.scene, &mut self.ui);
                 });
         }
 
-        // --- RIGHT INSPECTOR ---
-        if !is_narrow || self.ui.show_inspector_narrow {
+        // --- COLLAPSIBLE INSPECTOR ---
+        if self.ui.show_inspector {
             egui::SidePanel::right("rf3d_inspector")
-                .default_width(250.0)
-                .width_range(210.0..=340.0)
+                .default_width(275.0)
+                .width_range(225.0..=360.0)
+                .frame(
+                    egui::Frame::new()
+                        .fill(BG_PANEL)
+                        .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                        .inner_margin(egui::Margin::same(10)),
+                )
                 .show(ctx, |ui| {
                     draw_inspector(ui, &mut self.scene, &mut self.ui);
                 });
@@ -972,57 +1113,101 @@ impl Rf3dApp {
         // --- OPTIONAL 2D UV SPLIT VIEW ---
         if self.ui.uv_split_open {
             egui::SidePanel::right("rf3d_uv_split")
-                .default_width((screen.width() * 0.34).clamp(240.0, 500.0))
+                .default_width((screen.width() * 0.34).clamp(240.0, 480.0))
+                .frame(
+                    egui::Frame::new()
+                        .fill(BG_PANEL)
+                        .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                        .inner_margin(egui::Margin::same(10)),
+                )
                 .show(ctx, |ui| {
                     self.uv_view.show(ui, &mut self.scene, &mut self.ui, &mut self.paint, &mut self.history);
                 });
         }
 
-        // --- CENTER 3D VIEWPORT RECT (transparent; wgpu renders 3D scene directly underneath) ---
-        let central = egui::CentralPanel::default()
-            .frame(egui::Frame::NONE)
-            .show(ctx, |ui| {
-                let rect = ui.max_rect();
-                self.viewport_rect_pts = rect;
+        // IMPORTANT: No CentralPanel! Compute viewport rect directly so egui never places
+        // a background layer that would block 3D viewport touch/stylus hit-testing.
+        let vp = ctx.available_rect();
+        self.viewport_rect_pts = vp;
 
-                // Bottom-left touch HUD pills
-                let hud_pos = egui::pos2(rect.left() + 12.0, rect.bottom() - 40.0);
-                egui::Area::new(egui::Id::new("rf3d_hud_pills"))
-                    .fixed_pos(hud_pos)
-                    .show(ctx, |ui| {
+        // --- FLOATING BOTTOM-CENTER VIEWPORT HUD PILL ---
+        let hud_y = (vp.bottom() - 52.0).max(vp.top() + 8.0);
+        egui::Area::new(egui::Id::new("rf3d_hud_pills"))
+            .order(egui::Order::Foreground)
+            .pivot(egui::Align2::CENTER_TOP)
+            .fixed_pos(egui::pos2(vp.center().x, hud_y))
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(Color32::from_rgba_premultiplied(20, 24, 34, 228))
+                    .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                    .corner_radius(egui::CornerRadius::same(14))
+                    .inner_margin(egui::Margin::symmetric(10, 5))
+                    .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            let nav_lbl = if self.input_router.two_finger_pan_mode {
-                                "2F: Pan"
+                            let nav_lbl = if self.input_router.allow_single_finger_orbit {
+                                "1F Orbit • 2F Pan/Zoom"
                             } else {
-                                "2F: Orbit"
+                                "Strict 2F Only"
                             };
-                            if ui.button(nav_lbl).on_hover_text("Toggle 2-Finger Orbit vs Pan").clicked() {
-                                self.input_router.two_finger_pan_mode = !self.input_router.two_finger_pan_mode;
+                            if ui
+                                .add(egui::Button::new(RichText::new(nav_lbl).size(12.0)).frame(false))
+                                .on_hover_text("Toggle 1-Finger Orbit vs Strict 2-Finger Camera")
+                                .clicked()
+                            {
+                                self.input_router.allow_single_finger_orbit =
+                                    !self.input_router.allow_single_finger_orbit;
+                                self.input_router.reset_touches();
+                            }
+                            ui.separator();
+                            for (p, lbl) in [(0u8, "Persp"), (1, "Front"), (2, "Side"), (3, "Top")] {
+                                if ui.small_button(lbl).clicked() {
+                                    self.ui.pending_events.push(UiAction::SetCameraPreset(p));
+                                }
                             }
                             if let Some((ref msg, is_err)) = self.ui.status_toast {
-                                let col = if is_err {
-                                    Color32::from_rgb(248, 113, 113)
-                                } else {
-                                    Color32::from_rgb(203, 213, 225)
-                                };
-                                ui.label(RichText::new(msg).small().color(col));
+                                ui.separator();
+                                let col = if is_err { ACCENT_RED } else { TEXT_MUTED };
+                                ui.label(RichText::new(msg).size(12.0).color(col));
                             }
                         });
                     });
             });
-        let _ = central;
+
+        // Subtle active tool chip top-left of viewport
+        egui::Area::new(egui::Id::new("rf3d_vp_badge"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(egui::pos2(vp.left() + 10.0, vp.top() + 10.0))
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(Color32::from_rgba_premultiplied(20, 24, 34, 200))
+                    .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                    .corner_radius(egui::CornerRadius::same(8))
+                    .inner_margin(egui::Margin::symmetric(9, 4))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!("{}  •  S Pen edits / Finger navigates", self.ui.tool.label()))
+                                .size(11.5)
+                                .color(TEXT_MUTED),
+                        );
+                    });
+            });
 
         // --- LIGHT POPOVER FOR FULL PREVIEW ---
         if self.ui.show_light_popover && self.scene.viewport_mode == ViewportMode::FullPreview {
             egui::Window::new("Single Light (Full Preview)")
                 .collapsible(false)
-                .default_pos(egui::pos2(screen.center().x - 130.0, 56.0))
+                .default_pos(egui::pos2(screen.center().x - 130.0, 62.0))
                 .show(ctx, |ui| {
-                    ui.add(Slider::new(&mut self.scene.light.azimuth_deg, -180.0..=180.0).text("Azimuth"));
-                    ui.add(Slider::new(&mut self.scene.light.elevation_deg, -30.0..=89.0).text("Elevation"));
-                    ui.add(Slider::new(&mut self.scene.light.intensity, 0.2..=8.0).text("Intensity"));
-                    ui.add(Slider::new(&mut self.scene.light.ambient_fill, 0.0..=1.0).text("Ambient"));
-                    ui.color_edit_button_rgb(&mut self.scene.light.color);
+                    egui::Frame::new().fill(BG_CARD).corner_radius(egui::CornerRadius::same(8)).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
+                        ui.add(Slider::new(&mut self.scene.light.azimuth_deg, -180.0..=180.0).text("Azimuth"));
+                        ui.add(Slider::new(&mut self.scene.light.elevation_deg, -30.0..=89.0).text("Elevation"));
+                        ui.add(Slider::new(&mut self.scene.light.intensity, 0.2..=8.0).text("Intensity"));
+                        ui.add(Slider::new(&mut self.scene.light.ambient_fill, 0.0..=1.0).text("Ambient"));
+                        ui.horizontal(|ui| {
+                            ui.label("Color");
+                            ui.color_edit_button_rgb(&mut self.scene.light.color);
+                        });
+                    });
                     if ui.button("Close").clicked() {
                         self.ui.show_light_popover = false;
                     }
@@ -1036,6 +1221,10 @@ impl Rf3dApp {
 
 impl ApplicationHandler for Rf3dApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        self.is_suspended = false;
+        self.ui.has_all_files = platform::has_all_files_access();
+        self.ui.invalidate_dir_cache();
+
         if self.window.is_none() {
             let attrs = Window::default_attributes()
                 .with_title("Rf3D")
@@ -1049,25 +1238,52 @@ impl ApplicationHandler for Rf3dApp {
                 None,
                 None,
             );
-            let render = RenderState::new(Arc::clone(&win)).ok();
+            let render = match RenderState::new(Arc::clone(&win)) {
+                Ok(r) => Some(r),
+                Err(e) => {
+                    log::error!("RenderState::new failed: {e}");
+                    None
+                }
+            };
             self.window = Some(win);
             self.egui_state = Some(egui_state);
             self.render = render;
         } else if let (Some(win), Some(ref mut render)) = (self.window.clone(), self.render.as_mut()) {
             render.recreate_surface(win);
         }
+        if let Some(ref win) = self.window {
+            win.request_redraw();
+        }
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _window_id: WindowId, event: WindowEvent) {
-        if let Some(ref mut es) = self.egui_state {
-            if let Some(ref win) = self.window {
-                let res = es.on_window_event(win, &event);
-                if res.consumed {
-                    if let WindowEvent::RedrawRequested = event {
-                        // Continue to render below.
-                    } else {
-                        win.request_redraw();
-                        return;
+        // On Android, only pass touches to egui when hitting UI controls so 3D viewport gestures
+        // (1F orbit / 2F pan+zoom / S Pen paint) never get fought or swallowed by egui_winit.
+        #[cfg(target_os = "android")]
+        let forward_to_egui = match &event {
+            WindowEvent::Touch(t) => {
+                let ppp = self.egui_ctx.pixels_per_point().max(1.0);
+                let pos = egui::pos2(t.location.x as f32 / ppp, t.location.y as f32 / ppp);
+                self.is_point_over_ui(pos) || self.egui_ctx.wants_pointer_input()
+            }
+            _ => true,
+        };
+        #[cfg(not(target_os = "android"))]
+        let forward_to_egui = true;
+
+        if forward_to_egui {
+            if let Some(ref mut es) = self.egui_state {
+                if let Some(ref win) = self.window {
+                    let res = es.on_window_event(win, &event);
+                    if res.consumed {
+                        if let WindowEvent::RedrawRequested = event {
+                            // Continue to render below.
+                        } else {
+                            if !self.is_suspended {
+                                win.request_redraw();
+                            }
+                            return;
+                        }
                     }
                 }
             }
@@ -1076,8 +1292,10 @@ impl ApplicationHandler for Rf3dApp {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => {
-                if let Some(ref mut render) = self.render {
-                    render.resize(size.width, size.height);
+                if !self.is_suspended {
+                    if let Some(ref mut render) = self.render {
+                        render.resize(size.width, size.height);
+                    }
                 }
             }
             WindowEvent::ModifiersChanged(m) => {
@@ -1106,7 +1324,7 @@ impl ApplicationHandler for Rf3dApp {
             }
             #[cfg(not(target_os = "android"))]
             WindowEvent::MouseInput { state, button, .. } => {
-                let over_ui = self.egui_ctx.is_pointer_over_area() || self.ui.file_dialog.is_some();
+                let over_ui = self.is_point_over_ui(egui::pos2(self.mouse_pos.x, self.mouse_pos.y));
                 match button {
                     MouseButton::Left => {
                         if state == ElementState::Pressed && !over_ui {
@@ -1134,7 +1352,7 @@ impl ApplicationHandler for Rf3dApp {
             }
             #[cfg(not(target_os = "android"))]
             WindowEvent::MouseWheel { delta, .. } => {
-                if !self.egui_ctx.is_pointer_over_area() {
+                if !self.is_point_over_ui(egui::pos2(self.mouse_pos.x, self.mouse_pos.y)) {
                     let y = match delta {
                         MouseScrollDelta::LineDelta(_, y) => y * 0.12,
                         MouseScrollDelta::PixelDelta(p) => p.y as f32 * 0.002,
@@ -1143,6 +1361,9 @@ impl ApplicationHandler for Rf3dApp {
                 }
             }
             WindowEvent::RedrawRequested => {
+                if self.is_suspended {
+                    return;
+                }
                 self.poll_platform_and_worker();
                 self.process_ui_actions();
 
@@ -1170,19 +1391,28 @@ impl ApplicationHandler for Rf3dApp {
                 if let Some(render) = self.render.as_mut() {
                     render.render_frame(&mut self.scene, vp_px, gizmo_mode, active_axis, &egui_ctx, full_output, ppp);
                 }
-                win.request_redraw();
+                if !self.is_suspended {
+                    win.request_redraw();
+                }
             }
             _ => {}
         }
     }
 
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
+        self.is_suspended = true;
         self.input_router.reset_touches();
+        // Release VkSurfaceKHR immediately before Android destroys ANativeWindow
+        if let Some(ref mut render) = self.render {
+            render.suspend();
+        }
     }
 
     fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
-        if let Some(ref win) = self.window {
-            win.request_redraw();
+        if !self.is_suspended {
+            if let Some(ref win) = self.window {
+                win.request_redraw();
+            }
         }
     }
 }

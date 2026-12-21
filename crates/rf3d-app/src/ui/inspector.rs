@@ -480,22 +480,26 @@ fn draw_paint_tab(ui: &mut Ui, scene: &mut Scene, state: &mut UiState) {
     let mut dirty_channels = Vec::new();
     for (idx, layer) in mat.paint_layers.iter_mut().enumerate().rev() {
         let is_active = state.active_paint_layer_id == Some(layer.id);
-        ui.group(|ui| {
+        super::card_frame().show(ui, |ui| {
             ui.horizontal(|ui| {
                 if ui.checkbox(&mut layer.visible, "").changed() {
                     dirty_channels.push(layer.channel);
                 }
-                let kind = if layer.is_mask { "[M]" } else { "[L]" };
-                if ui.selectable_label(is_active, format!("{kind} {}", layer.name)).clicked() {
+                let kind = if layer.is_mask { "Mask" } else { "Layer" };
+                let kind_col = if layer.is_mask { super::ACCENT_AMBER } else { super::ACCENT_BLUE };
+                ui.label(RichText::new(kind).size(11.0).strong().color(kind_col));
+                if ui.selectable_label(is_active, &layer.name).clicked() {
                     state.active_paint_layer_id = Some(layer.id);
                     state.brush.channel = layer.channel;
                 }
-                if ui.small_button("X").clicked() {
-                    remove_idx = Some(idx);
-                    dirty_channels.push(layer.channel);
-                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button(RichText::new("Del").color(super::ACCENT_RED)).clicked() {
+                        remove_idx = Some(idx);
+                        dirty_channels.push(layer.channel);
+                    }
+                });
             });
-            if ui.add(Slider::new(&mut layer.opacity, 0.0..=1.0).text("Op")).changed() {
+            if ui.add(Slider::new(&mut layer.opacity, 0.0..=1.0).text("Opacity")).changed() {
                 dirty_channels.push(layer.channel);
             }
         });

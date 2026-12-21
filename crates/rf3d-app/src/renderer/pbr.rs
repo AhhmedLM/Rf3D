@@ -310,7 +310,11 @@ impl PbrRenderer {
             let Some(mat) = mat else { continue };
 
             let wm = scene.world_matrix(nid);
-            let nm = wm.inverse().transpose();
+            let nm = if wm.determinant().abs() > 1e-8 {
+                wm.inverse().transpose()
+            } else {
+                Mat4::IDENTITY
+            };
             let alb_id = mat.active_texture_id(PaintChannel::Albedo).map(|t| t.0);
             let rgh_id = mat.active_texture_id(PaintChannel::Roughness).map(|t| t.0);
             let met_id = mat.active_texture_id(PaintChannel::Metallic).map(|t| t.0);
@@ -430,14 +434,42 @@ fn tex_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
 }
 
 fn upload_full_texture(device: &wgpu::Device, queue: &wgpu::Queue, data: &TextureData) -> GpuTexture {
+    let max_dim = device.limits().max_texture_dimension_2d.max(256);
+    let expected = (data.width as usize)
+        .saturating_mul(data.height as usize)
+        .saturating_mul(4);
+
+    let (w, h, owned_pixels): (u32, u32, Option<Vec<u8>>) =
+        if data.width == 0 || data.height == 0 || data.pixels.len() != expected {
+            (1, 1, Some(vec![220, 220, 225, 255]))
+        } else if data.width > max_dim || data.height > max_dim {
+            let scale = (data.width.max(data.height) as f32 / max_dim as f32).max(1.0);
+            let nw = ((data.width as f32 / scale).floor() as u32).clamp(1, max_dim);
+            let nh = ((data.height as f32 / scale).floor() as u32).clamp(1, max_dim);
+            let mut down = vec![0u8; (nw as usize) * (nh as usize) * 4];
+            for y in 0..nh {
+                let sy = ((y as u64 * data.height as u64) / nh as u64).min((data.height - 1) as u64) as u32;
+                for x in 0..nw {
+                    let sx = ((x as u64 * data.width as u64) / nw as u64).min((data.width - 1) as u64) as u32;
+                    let src = (sy as usize * data.width as usize + sx as usize) * 4;
+                    let dst = (y as usize * nw as usize + x as usize) * 4;
+                    down[dst..dst + 4].copy_from_slice(&data.pixels[src..src + 4]);
+                }
+            }
+            (nw, nh, Some(down))
+        } else {
+            (data.width, data.height, None)
+        };
+
+    let pixels: &[u8] = owned_pixels.as_deref().unwrap_or(&data.pixels);
     let format = if data.srgb {
         wgpu::TextureFormat::Rgba8UnormSrgb
     } else {
         wgpu::TextureFormat::Rgba8Unorm
     };
     let size = wgpu::Extent3d {
-        width: data.width.max(1),
-        height: data.height.max(1),
+        width: w,
+        height: h,
         depth_or_array_layers: 1,
     };
     let texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -457,19 +489,19 @@ fn upload_full_texture(device: &wgpu::Device, queue: &wgpu::Queue, data: &Textur
             origin: wgpu::Origin3d::ZERO,
             aspect: wgpu::TextureAspect::All,
         },
-        &data.pixels,
+        pixels,
         wgpu::TexelCopyBufferLayout {
             offset: 0,
-            bytes_per_row: Some(data.width * 4),
-            rows_per_image: Some(data.height),
+            bytes_per_row: Some(w * 4),
+            rows_per_image: Some(h),
         },
         size,
     );
     let view = texture.create_view(&Default::default());
     GpuTexture {
         revision: data.revision,
-        width: data.width,
-        height: data.height,
+        width: w,
+        height: h,
         _texture: texture,
         view,
     }

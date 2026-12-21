@@ -17,6 +17,10 @@ fn android_main(android_app: android_activity::AndroidApp) {
             .with_tag("Rf3D"),
     );
 
+    std::panic::set_hook(Box::new(|info| {
+        log::error!("Rf3D PANIC: {info}");
+    }));
+
     platform::android::init_from_android_app(&android_app);
 
     let event_loop = EventLoop::builder()
