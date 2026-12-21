@@ -1,0 +1,37 @@
+[package]
+name = "rf3d-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Rf3D native Rust Android & desktop app (wgpu Vulkan/GLES + egui + S Pen)"
+
+[lib]
+name = "rf3d"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "rf3d"
+path = "src/main.rs"
+
+[dependencies]
+rf3d-core = { path = "../rf3d-core" }
+wgpu.workspace = true
+egui.workspace = true
+egui-wgpu.workspace = true
+egui-winit.workspace = true
+winit.workspace = true
+glam.workspace = true
+bytemuck.workspace = true
+log.workspace = true
+pollster.workspace = true
+parking_lot.workspace = true
+
+[target.'cfg(all(unix, not(any(target_os = "android", target_os = "macos"))))'.dependencies]
+winit = { workspace = true, features = ["x11", "wayland", "wayland-dlopen"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+winit = { workspace = true, features = ["android-game-activity"] }
+android-activity.workspace = true
+ndk.workspace = true
+jni.workspace = true
+android_logger.workspace = true

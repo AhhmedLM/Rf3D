@@ -1,0 +1,226 @@
+use std::collections::HashMap;
+
+/// Matches Android `MotionEvent.TOOL_TYPE_*`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolType {
+    Stylus,
+    Eraser,
+    Finger,
+    Mouse,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PointerAction {
+    Down,
+    Move,
+    Up,
+    Cancel,
+    Hover,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct RawPointerEvent {
+    pub pointer_id: i32,
+    pub tool_type: ToolType,
+    pub action: PointerAction,
+    pub x: f32,
+    pub y: f32,
+    pub pressure: f32,
+    pub touch_major: f32,
+    pub stylus_primary_btn: bool,
+    pub timestamp_ms: u64,
+}
+
+/// Strict output actions produced by `InputRouter` for the 3D viewport / 2D UV canvas.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CanvasAction {
+    StylusDown { x: f32, y: f32, pressure: f32, eraser: bool, primary_btn: bool },
+    StylusMove { x: f32, y: f32, pressure: f32, eraser: bool, primary_btn: bool },
+    StylusUp { x: f32, y: f32, eraser: bool },
+    Orbit { dx: f32, dy: f32 },
+    Pan { dx: f32, dy: f32 },
+    Zoom { delta: f32 },
+    /// Swallowed by Palm Rejection or single-finger lock (never edits the scene).
+    Ignored,
+}
+
+/// Enforces strict separation between S Pen (`TOOL_TYPE_STYLUS`) for editing/painting
+/// and Two Fingers (`TOOL_TYPE_FINGER`) for camera Orbit/Pan/Zoom, with Palm Rejection.
+pub struct InputRouter {
+    /// Active non-rejected fingers currently touching the canvas.
+    fingers: HashMap<i32, [f32; 2]>,
+    active_stylus_id: Option<i32>,
+    last_stylus_ms: u64,
+    prev_centroid: Option<[f32; 2]>,
+    prev_pinch_dist: Option<f32>,
+    /// When true, 2-finger centroid drag pans instead of orbits (also accessible via 3-finger pan).
+    pub two_finger_pan_mode: bool,
+    pub palm_reject_cooldown_ms: u64,
+    pub palm_max_touch_major_px: f32,
+}
+
+impl Default for InputRouter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl InputRouter {
+    pub fn new() -> Self {
+        Self {
+            fingers: HashMap::new(),
+            active_stylus_id: None,
+            last_stylus_ms: 0,
+            prev_centroid: None,
+            prev_pinch_dist: None,
+            two_finger_pan_mode: false,
+            palm_reject_cooldown_ms: 300,
+            palm_max_touch_major_px: 42.0,
+        }
+    }
+
+    pub fn is_stylus_active(&self) -> bool {
+        self.active_stylus_id.is_some()
+    }
+
+    pub fn active_finger_count(&self) -> usize {
+        self.fingers.len()
+    }
+
+    pub fn reset_touches(&mut self) {
+        self.fingers.clear();
+        self.prev_centroid = None;
+        self.prev_pinch_dist = None;
+    }
+
+    /// Processes a single pointer event on the canvas (caller should handle UI hit-testing).
+    pub fn process(&mut self, ev: RawPointerEvent, over_ui: bool) -> Vec<CanvasAction> {
+        let mut actions = Vec::new();
+        match ev.tool_type {
+            ToolType::Stylus | ToolType::Eraser => {
+                self.last_stylus_ms = ev.timestamp_ms;
+                let eraser = ev.tool_type == ToolType::Eraser;
+                match ev.action {
+                    PointerAction::Hover => {
+                        // Hovering S Pen triggers palm rejection while writing.
+                        self.reset_touches();
+                    }
+                    PointerAction::Down => {
+                        if over_ui {
+                            return vec![CanvasAction::Ignored];
+                        }
+                        self.active_stylus_id = Some(ev.pointer_id);
+                        self.reset_touches();
+                        actions.push(CanvasAction::StylusDown {
+                            x: ev.x,
+                            y: ev.y,
+                            pressure: ev.pressure.clamp(0.05, 1.0),
+                            eraser,
+                            primary_btn: ev.stylus_primary_btn,
+                        });
+                    }
+                    PointerAction::Move => {
+                        if self.active_stylus_id == Some(ev.pointer_id) {
+                            actions.push(CanvasAction::StylusMove {
+                                x: ev.x,
+                                y: ev.y,
+                                pressure: ev.pressure.clamp(0.05, 1.0),
+                                eraser,
+                                primary_btn: ev.stylus_primary_btn,
+                            });
+                        }
+                    }
+                    PointerAction::Up | PointerAction::Cancel => {
+                        if self.active_stylus_id == Some(ev.pointer_id) {
+                            self.active_stylus_id = None;
+                            actions.push(CanvasAction::StylusUp {
+                                x: ev.x,
+                                y: ev.y,
+                                eraser,
+                            });
+                        }
+                    }
+                }
+            }
+            ToolType::Finger | ToolType::Unknown => {
+                // Always clear lifted fingers so state never gets stuck.
+                if matches!(ev.action, PointerAction::Up | PointerAction::Cancel) {
+                    self.fingers.remove(&ev.pointer_id);
+                    if self.fingers.len() < 2 {
+                        self.prev_centroid = None;
+                        self.prev_pinch_dist = None;
+                    }
+                    return vec![CanvasAction::Ignored];
+                }
+
+                // Palm rejection checks:
+                let stylus_recent = self.last_stylus_ms > 0
+                    && ev.timestamp_ms.saturating_sub(self.last_stylus_ms) < self.palm_reject_cooldown_ms;
+                if self.active_stylus_id.is_some()
+                    || stylus_recent
+                    || ev.touch_major > self.palm_max_touch_major_px
+                    || over_ui
+                {
+                    return vec![CanvasAction::Ignored];
+                }
+
+                match ev.action {
+                    PointerAction::Down | PointerAction::Move => {
+                        self.fingers.insert(ev.pointer_id, [ev.x, ev.y]);
+                    }
+                    _ => return vec![CanvasAction::Ignored],
+                }
+
+                // Strict single-finger lock: 1 finger NEVER selects, paints, or edits!
+                if self.fingers.len() < 2 {
+                    self.prev_centroid = None;
+                    self.prev_pinch_dist = None;
+                    return vec![CanvasAction::Ignored];
+                }
+
+                // Multi-finger camera navigation (2 fingers: Orbit/Pinch Zoom; 3 fingers: Pan).
+                let pts: Vec<[f32; 2]> = self.fingers.values().copied().collect();
+                let n = pts.len() as f32;
+                let cx = pts.iter().map(|p| p[0]).sum::<f32>() / n;
+                let cy = pts.iter().map(|p| p[1]).sum::<f32>() / n;
+                let cur_centroid = [cx, cy];
+
+                let dx_p = pts[0][0] - pts[1][0];
+                let dy_p = pts[0][1] - pts[1][1];
+                let cur_dist = (dx_p * dx_p + dy_p * dy_p).sqrt().max(1.0);
+
+                if let Some(prev_c) = self.prev_centroid {
+                    let dx = cur_centroid[0] - prev_c[0];
+                    let dy = cur_centroid[1] - prev_c[1];
+                    if dx.abs() > 0.1 || dy.abs() > 0.1 {
+                        if self.fingers.len() >= 3 || self.two_finger_pan_mode {
+                            actions.push(CanvasAction::Pan { dx, dy });
+                        } else {
+                            actions.push(CanvasAction::Orbit { dx, dy });
+                        }
+                    }
+                }
+                if let Some(prev_d) = self.prev_pinch_dist {
+                    if prev_d > 8.0 {
+                        let ratio = cur_dist / prev_d;
+                        let z_delta = ratio.ln();
+                        if z_delta.abs() > 0.002 {
+                            actions.push(CanvasAction::Zoom { delta: z_delta });
+                        }
+                    }
+                }
+                self.prev_centroid = Some(cur_centroid);
+                self.prev_pinch_dist = Some(cur_dist);
+            }
+            ToolType::Mouse => {
+                // Desktop fallback handled separately by winit mouse events.
+                actions.push(CanvasAction::Ignored);
+            }
+        }
+        if actions.is_empty() {
+            actions.push(CanvasAction::Ignored);
+        }
+        actions
+    }
+}

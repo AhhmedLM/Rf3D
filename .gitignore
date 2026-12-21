@@ -1,0 +1,16 @@
+target/
+dist/
+android/.gradle/
+android/.kotlin/
+android/build/
+android/app/build/
+android/app/src/main/jniLibs/
+android/local.properties
+*.keystore
+*.jks
+*.apk
+*.aab
+*.idsig
+.DS_Store
+*.swp
+*~

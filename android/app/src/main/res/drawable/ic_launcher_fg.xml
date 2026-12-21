@@ -1,0 +1,19 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#16181D"
+        android:pathData="M0,0h108v108h-108z" />
+    <!-- Stylized isometric 3D cube representing Rf3D -->
+    <path
+        android:fillColor="#3B82F6"
+        android:pathData="M54,24 L82,40 L54,56 L26,40 Z" />
+    <path
+        android:fillColor="#2563EB"
+        android:pathData="M26,40 L54,56 L54,86 L26,70 Z" />
+    <path
+        android:fillColor="#F59E0B"
+        android:pathData="M54,56 L82,40 L82,70 L54,86 Z" />
+</vector>
